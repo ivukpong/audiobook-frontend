@@ -69,6 +69,9 @@ export default function AudioPlayer({
   const saveTimer = useRef<NodeJS.Timeout>();
   const offlineObjectUrlRef = useRef<string | null>(null);
   const chapterProgressRef = useRef<Map<number, number>>(new Map());
+  // Mirrors activeChapterOrder for code that fires later (setTimeout callbacks)
+  // and would otherwise close over a stale value from the render that scheduled it.
+  const activeChapterOrderRef = useRef(0);
   const hasChapters = chapters.length > 0;
   const sortedChapters = hasChapters
     ? [...chapters].sort((a, b) => a.order - b.order)
@@ -84,6 +87,11 @@ export default function AudioPlayer({
   const hasPrevChapter = activeChapterIndex > 0;
   const hasNextChapter =
     activeChapterIndex >= 0 && activeChapterIndex < sortedChapters.length - 1;
+
+  const updateActiveChapterOrder = useCallback((order: number) => {
+    activeChapterOrderRef.current = order;
+    setActiveChapterOrder(order);
+  }, []);
 
   const clearOfflineObjectUrl = useCallback(() => {
     if (offlineObjectUrlRef.current) {
@@ -123,14 +131,14 @@ export default function AudioPlayer({
       audio.load();
       if (seekTo !== undefined) audio.currentTime = seekTo;
       if (chapterOrderOverride !== undefined) {
-        setActiveChapterOrder(chapterOrderOverride);
+        updateActiveChapterOrder(chapterOrderOverride);
       }
       if (wasPlaying) await audio.play().catch(() => undefined);
 
       setLoading(false);
       return true;
     },
-    [bookId, clearOfflineObjectUrl],
+    [bookId, clearOfflineObjectUrl, updateActiveChapterOrder],
   );
 
   const loadStream = useCallback(
@@ -138,8 +146,9 @@ export default function AudioPlayer({
       try {
         setLoading(true);
         setOfflineMode(false);
+        const resolvedChapterOrder = chapterOrderOverride ?? activeChapterOrderRef.current;
         const chapter = hasChapters
-          ? chapters.find((item) => item.order === (chapterOrderOverride ?? activeChapterOrder)) ||
+          ? chapters.find((item) => item.order === resolvedChapterOrder) ||
             chapters[0]
           : undefined;
         const { data } = await api.get(`/playback/stream/${bookId}`, {
@@ -154,16 +163,21 @@ export default function AudioPlayer({
         audio.load();
         if (seekTo !== undefined) audio.currentTime = seekTo;
         if (chapterOrderOverride !== undefined) {
-          setActiveChapterOrder(chapterOrderOverride);
+          updateActiveChapterOrder(chapterOrderOverride);
         } else if (typeof data?.chapter?.order === "number") {
-          setActiveChapterOrder(data.chapter.order);
+          updateActiveChapterOrder(data.chapter.order);
         }
         if (wasPlaying) await audio.play().catch(() => undefined);
         setLoading(false);
-        // Refresh signed URL every 100s (before 120s TTL expires)
+        // Refresh signed URL every 100s (before 120s TTL expires). Read the
+        // chapter from the ref (always current) rather than closing over
+        // whichever chapter was active when this loadStream instance was
+        // created — otherwise a chapter switch made after this closure was
+        // memoized reschedules the refresh against the stale chapter and
+        // silently reverts playback back to it ~100s later.
         clearTimeout(urlRefreshTimer.current);
         urlRefreshTimer.current = setTimeout(
-          () => loadStream(audioRef.current?.currentTime, activeChapterOrder),
+          () => loadStream(audioRef.current?.currentTime, activeChapterOrderRef.current),
           100_000,
         );
       } catch (e: any) {
@@ -177,7 +191,7 @@ export default function AudioPlayer({
       clearOfflineObjectUrl,
       chapters,
       hasChapters,
-      activeChapterOrder,
+      updateActiveChapterOrder,
     ],
   );
 

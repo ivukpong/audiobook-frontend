@@ -35,14 +35,33 @@ function PaymentCallbackContent() {
       return;
     }
 
-    api
-      .post(`/purchases/verify/${reference}`)
-      .then(({ data }) => {
-        setBookId(data.bookId);
-        setStatus("success");
-        setTimeout(() => router.push("/library"), 3000);
-      })
-      .catch(() => setStatus("failed"));
+    let cancelled = false;
+    const attempts = 3;
+
+    const verify = async () => {
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        try {
+          const { data } = await api.post(`/purchases/verify/${reference}`);
+          if (cancelled) return;
+          setBookId(data.bookId);
+          setStatus("success");
+          setTimeout(() => router.push("/library"), 3000);
+          return;
+        } catch (err: any) {
+          const status = err?.response?.status;
+          // Don't retry a definitive rejection (e.g. payment genuinely failed) —
+          // only retry on transient errors (network blips, cold-starting server).
+          if (status && status < 500) break;
+          if (attempt < attempts) await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+      if (!cancelled) setStatus("failed");
+    };
+
+    verify();
+    return () => {
+      cancelled = true;
+    };
   }, [searchParams, router]);
 
   return (
