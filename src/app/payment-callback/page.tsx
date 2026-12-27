@@ -36,7 +36,7 @@ function PaymentCallbackContent() {
     }
 
     let cancelled = false;
-    const attempts = 3;
+    const attempts = 10;
 
     const verify = async () => {
       for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -49,10 +49,12 @@ function PaymentCallbackContent() {
           return;
         } catch (err: any) {
           const status = err?.response?.status;
-          // Don't retry a definitive rejection (e.g. payment genuinely failed) —
-          // only retry on transient errors (network blips, cold-starting server).
-          if (status && status < 500) break;
-          if (attempt < attempts) await new Promise((r) => setTimeout(r, 1500));
+          // Don't retry a definitive rejection (e.g. payment genuinely failed).
+          // Retry transient errors, and 409: Paystack is still processing the
+          // payment, which is common with bank transfers.
+          if (status && status < 500 && status !== 409) break;
+          if (cancelled) return;
+          if (attempt < attempts) await new Promise((r) => setTimeout(r, 3000));
         }
       }
       if (!cancelled) setStatus("failed");
@@ -103,7 +105,9 @@ function PaymentCallbackContent() {
               Payment could not be verified
             </h1>
             <p className="text-gray-500 text-sm mt-2 mb-6">
-              If money was deducted, please contact us — it will be resolved.
+              If money was deducted, open your library in a few minutes. Your book
+              is added once Paystack confirms the payment. If it is still
+              missing, please contact us.
             </p>
             <div className="flex gap-3 justify-center">
               <Link

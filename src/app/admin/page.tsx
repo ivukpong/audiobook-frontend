@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Navbar from "@/components/layout/Navbar";
 import FileUpload from "@/components/FileUpload";
+import PurchasesPanel from "@/components/admin/PurchasesPanel";
 import ConfirmModal from "@/components/ui/ConfirmModal";
 import api from "@/lib/api";
 import { useAuthStore } from "@/store/auth.store";
@@ -123,6 +124,15 @@ export default function AdminPage() {
       toast.error(err?.response?.data?.message || "Failed to load admin data");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const refreshStats = async () => {
+    try {
+      const { data } = await api.get("/admin/stats");
+      setStats(data);
+    } catch {
+      // Stats are secondary here; the purchase change itself already succeeded.
     }
   };
 
@@ -562,6 +572,8 @@ export default function AdminPage() {
             </>
           )}
         </div>
+
+        {user?.role === "ADMIN" && <PurchasesPanel onChange={refreshStats} />}
 
         {/* Create/Edit Modal */}
         {showForm && (
