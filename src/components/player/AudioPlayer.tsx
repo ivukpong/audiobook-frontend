@@ -13,6 +13,7 @@ import {
   Minimize2,
   Download,
   CheckCircle2,
+  X,
 } from "lucide-react";
 import api from "@/lib/api";
 import type { BookChapter } from "@/types";
@@ -65,6 +66,11 @@ export default function AudioPlayer({
   const [fullscreen, setFullscreen] = useState(false);
   const [downloadedIds, setDownloadedIds] = useState<Set<string>>(new Set());
   const [downloading, setDownloading] = useState(false);
+  const [bookDownload, setBookDownload] = useState<{
+    current: number;
+    total: number;
+  } | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
   const [offlineMode, setOfflineMode] = useState(false);
   const [activeChapterOrder, setActiveChapterOrder] = useState(0);
   const playerRef = useRef<HTMLDivElement>(null);
@@ -266,26 +272,58 @@ export default function AudioPlayer({
     hasChapters,
   ]);
 
-  const downloadForOffline = async () => {
-    try {
-      setDownloading(true);
-      setError("");
-      const { data } = await api.get(`/playback/download/${bookId}`, {
-        headers: { "x-device-id": deviceId },
-        params: activeChapterId ? { chapterId: activeChapterId } : undefined,
-        responseType: "blob",
-      });
+  useEffect(() => () => downloadAbortRef.current?.abort(), [bookId]);
 
-      const blob = data instanceof Blob ? data : new Blob([data]);
-      await saveOfflineAudio(bookId, activeChapterId ?? WHOLE_BOOK_ID, blob);
-      await refreshDownloadedState();
+  const downloadChapters = async (chapterIds: (string | undefined)[]) => {
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
+    setDownloading(true);
+    setError("");
+    try {
+      // One at a time: chapters are large and phones have limited memory.
+      for (const chapterId of chapterIds) {
+        const { data } = await api.get(`/playback/download/${bookId}`, {
+          headers: { "x-device-id": deviceId },
+          params: chapterId ? { chapterId } : undefined,
+          responseType: "blob",
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        await saveOfflineAudio(bookId, chapterId ?? WHOLE_BOOK_ID, data);
+        await refreshDownloadedState();
+        setBookDownload(
+          (d) => d && { ...d, current: Math.min(d.current + 1, d.total) },
+        );
+      }
     } catch (e: any) {
+      if (controller.signal.aborted) return;
       setError(
-        e?.response?.data?.message || "Failed to download for offline use",
+        e?.name === "QuotaExceededError"
+          ? "Your device is out of storage space. Free up some space and try again."
+          : chapterIds.length > 1
+            ? "The download stopped. Chapters already saved are kept. Tap Download full book to continue."
+            : "Failed to download for offline use",
       );
     } finally {
-      setDownloading(false);
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+        setDownloading(false);
+        setBookDownload(null);
+      }
     }
+  };
+
+  const downloadForOffline = () => downloadChapters([activeChapterId]);
+
+  const missingChapterIds = sortedChapters
+    .map((chapter) => chapter.id)
+    .filter((id) => !downloadedIds.has(id));
+
+  const downloadFullBook = () => {
+    const total = sortedChapters.length;
+    // Counts the chapter being saved, so chapters saved earlier are included.
+    setBookDownload({ current: total - missingChapterIds.length + 1, total });
+    return downloadChapters(missingChapterIds);
   };
 
   const saveProgress = useCallback(() => {
@@ -419,6 +457,40 @@ export default function AudioPlayer({
     chapters.length > 1 ? "Download chapter" : "Download";
   const pct = duration > 0 ? (currentTime / duration) * 100 : 0;
 
+  const fullBookButton = sortedChapters.length > 1 && (
+    <button
+      type="button"
+      onClick={
+        bookDownload
+          ? () => downloadAbortRef.current?.abort()
+          : downloadFullBook
+      }
+      disabled={
+        !bookDownload && (downloading || missingChapterIds.length === 0)
+      }
+      className={`text-xs px-3 py-1 rounded-full font-medium flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed ${
+        fullscreen
+          ? "bg-white/10 text-gray-300 hover:bg-white/20"
+          : "bg-gray-100 text-gray-700 hover:bg-gray-200"
+      }`}
+    >
+      {bookDownload ? (
+        <>
+          <X size={13} /> Saving {bookDownload.current} of {bookDownload.total}
+          {" · "}Cancel
+        </>
+      ) : missingChapterIds.length === 0 ? (
+        <>
+          <CheckCircle2 size={13} /> Full book saved
+        </>
+      ) : (
+        <>
+          <Download size={13} /> Download full book
+        </>
+      )}
+    </button>
+  );
+
   const playerContent = (
     <div className="flex flex-col h-full gap-4">
       {error && (
@@ -473,14 +545,15 @@ export default function AudioPlayer({
                     ) : (
                       <>
                         <Download size={13} />{" "}
-                        {downloading ? "Saving..." : downloadLabel}
+                        {downloading && !bookDownload ? "Saving..." : downloadLabel}
                       </>
                     )}
                   </button>
+                  {fullBookButton}
                 </div>
                 {isDownloaded && (
                   <p className="text-sm font-medium text-emerald-400">
-                    {hasChapters
+                    {chapters.length > 1 && missingChapterIds.length > 0
                       ? "This chapter is available offline"
                       : "Available offline"}
                   </p>
@@ -511,14 +584,14 @@ export default function AudioPlayer({
                   </p>
                   {isDownloaded && (
                     <p className="mt-1 font-medium text-xs text-emerald-600">
-                      {hasChapters
+                      {chapters.length > 1 && missingChapterIds.length > 0
                       ? "This chapter is available offline"
                       : "Available offline"}
                     </p>
                   )}
                 </div>
               </div>
-              <div className="flex items-center gap-2 shrink-0 sm:ml-auto">
+              <div className="flex flex-wrap items-center gap-2 sm:justify-end sm:ml-auto">
                 <span className="text-xs px-3 py-1 rounded-full font-medium flex items-center gap-1 bg-blue-100 text-blue-700">
                   {offlineMode ? "📥 Offline" : "🔒 Stream"}
                 </span>
@@ -534,10 +607,11 @@ export default function AudioPlayer({
                   ) : (
                     <>
                       <Download size={13} />{" "}
-                      {downloading ? "Saving..." : downloadLabel}
+                      {downloading && !bookDownload ? "Saving..." : downloadLabel}
                     </>
                   )}
                 </button>
+                {fullBookButton}
               </div>
             </div>
           )}
