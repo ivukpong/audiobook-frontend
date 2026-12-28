@@ -18,9 +18,12 @@ import api from "@/lib/api";
 import type { BookChapter } from "@/types";
 import {
   getOfflineAudio,
-  hasOfflineAudio,
+  listOfflineChapterIds,
   saveOfflineAudio,
 } from "@/lib/offlineAudio";
+
+// Download key for a book that has no chapter list.
+const WHOLE_BOOK_ID = "whole-book";
 
 interface Props {
   bookId: string;
@@ -60,7 +63,7 @@ export default function AudioPlayer({
   const [error, setError] = useState("");
   const [playbackRate, setPlaybackRate] = useState(1);
   const [fullscreen, setFullscreen] = useState(false);
-  const [isDownloaded, setIsDownloaded] = useState(false);
+  const [downloadedIds, setDownloadedIds] = useState<Set<string>>(new Set());
   const [downloading, setDownloading] = useState(false);
   const [offlineMode, setOfflineMode] = useState(false);
   const [activeChapterOrder, setActiveChapterOrder] = useState(0);
@@ -72,6 +75,7 @@ export default function AudioPlayer({
   // Mirrors activeChapterOrder for code that fires later (setTimeout callbacks)
   // and would otherwise close over a stale value from the render that scheduled it.
   const activeChapterOrderRef = useRef(0);
+  const loadIdRef = useRef(0);
   const hasChapters = chapters.length > 0;
   const sortedChapters = hasChapters
     ? [...chapters].sort((a, b) => a.order - b.order)
@@ -81,6 +85,7 @@ export default function AudioPlayer({
       chapters[0]
     : undefined;
   const activeChapterId = activeChapter?.id;
+  const isDownloaded = downloadedIds.has(activeChapterId ?? WHOLE_BOOK_ID);
   const activeChapterIndex = sortedChapters.findIndex(
     (chapter) => chapter.order === activeChapterOrder,
   );
@@ -102,22 +107,33 @@ export default function AudioPlayer({
 
   const refreshDownloadedState = useCallback(async () => {
     try {
-      const available = await hasOfflineAudio(bookId);
-      setIsDownloaded(available);
+      setDownloadedIds(new Set(await listOfflineChapterIds(bookId)));
     } catch {
-      setIsDownloaded(false);
+      setDownloadedIds(new Set());
     }
   }, [bookId]);
 
+  const findChapter = useCallback(
+    (order: number) =>
+      chapters.find((chapter) => chapter.order === order) || chapters[0],
+    [chapters],
+  );
+
+  // Both loaders resolve to whether the requested chapter is now loaded. If
+  // another load starts first, the older one gives up so a slow response can't
+  // replace the chapter picked after it.
   const loadOffline = useCallback(
-    async (seekTo?: number, chapterOrderOverride?: number) => {
-      const blob = await getOfflineAudio(bookId);
-      if (!blob) return false;
+    async (seekTo: number | undefined, chapterOrder: number) => {
+      const loadId = ++loadIdRef.current;
+      const chapter = findChapter(chapterOrder);
+      const blob = await getOfflineAudio(
+        bookId,
+        chapter?.id ?? WHOLE_BOOK_ID,
+      ).catch(() => null);
 
       const audio = audioRef.current;
-      if (!audio) return false;
+      if (!blob || !audio || loadId !== loadIdRef.current) return false;
 
-      setLoading(true);
       setError("");
       setOfflineMode(true);
       clearTimeout(urlRefreshTimer.current);
@@ -130,69 +146,75 @@ export default function AudioPlayer({
       audio.src = objectUrl;
       audio.load();
       if (seekTo !== undefined) audio.currentTime = seekTo;
-      if (chapterOrderOverride !== undefined) {
-        updateActiveChapterOrder(chapterOrderOverride);
-      }
+      updateActiveChapterOrder(chapter?.order ?? 0);
       if (wasPlaying) await audio.play().catch(() => undefined);
 
       setLoading(false);
       return true;
     },
-    [bookId, clearOfflineObjectUrl, updateActiveChapterOrder],
+    [bookId, clearOfflineObjectUrl, findChapter, updateActiveChapterOrder],
   );
 
   const loadStream = useCallback(
-    async (seekTo?: number, chapterOrderOverride?: number) => {
+    async (seekTo: number | undefined, chapterOrder: number) => {
+      const loadId = ++loadIdRef.current;
       try {
         setLoading(true);
-        setOfflineMode(false);
-        const resolvedChapterOrder = chapterOrderOverride ?? activeChapterOrderRef.current;
-        const chapter = hasChapters
-          ? chapters.find((item) => item.order === resolvedChapterOrder) ||
-            chapters[0]
-          : undefined;
+        const chapter = findChapter(chapterOrder);
         const { data } = await api.get(`/playback/stream/${bookId}`, {
           headers: { "x-device-id": deviceId },
           params: chapter?.id ? { chapterId: chapter.id } : undefined,
         });
         const audio = audioRef.current;
-        if (!audio) return;
+        if (!audio || loadId !== loadIdRef.current) return false;
         const wasPlaying = !audio.paused;
+        setError("");
+        setOfflineMode(false);
         clearOfflineObjectUrl();
         audio.src = data.url;
         audio.load();
         if (seekTo !== undefined) audio.currentTime = seekTo;
-        if (chapterOrderOverride !== undefined) {
-          updateActiveChapterOrder(chapterOrderOverride);
-        } else if (typeof data?.chapter?.order === "number") {
-          updateActiveChapterOrder(data.chapter.order);
-        }
+        updateActiveChapterOrder(chapter?.order ?? 0);
         if (wasPlaying) await audio.play().catch(() => undefined);
+        if (loadId !== loadIdRef.current) return false;
         setLoading(false);
         // Refresh signed URL every 100s (before 120s TTL expires). Read the
         // chapter from the ref (always current) rather than closing over
-        // whichever chapter was active when this loadStream instance was
-        // created — otherwise a chapter switch made after this closure was
-        // memoized reschedules the refresh against the stale chapter and
-        // silently reverts playback back to it ~100s later.
+        // whichever chapter was active when this refresh was scheduled.
         clearTimeout(urlRefreshTimer.current);
         urlRefreshTimer.current = setTimeout(
           () => loadStream(audioRef.current?.currentTime, activeChapterOrderRef.current),
           100_000,
         );
+        return true;
       } catch (e: any) {
-        setError(e?.response?.data?.message || "Failed to load audio");
+        if (loadId !== loadIdRef.current) return false;
+        setError(
+          e?.response?.data?.message ||
+            "Could not load this chapter. Check your internet connection and try again.",
+        );
         setLoading(false);
+        return false;
       }
     },
     [
       bookId,
       deviceId,
       clearOfflineObjectUrl,
-      chapters,
-      hasChapters,
+      findChapter,
       updateActiveChapterOrder,
     ],
+  );
+
+  const loadChapter = useCallback(
+    async (seekTo: number | undefined, chapterOrder: number) => {
+      const expected = loadIdRef.current + 1;
+      if (await loadOffline(seekTo, chapterOrder)) return true;
+      // Superseded while checking for a download.
+      if (loadIdRef.current !== expected) return false;
+      return loadStream(seekTo, chapterOrder);
+    },
+    [loadOffline, loadStream],
   );
 
   useEffect(() => {
@@ -223,16 +245,14 @@ export default function AudioPlayer({
       if (hasChapters) {
         chapterProgressRef.current.set(savedChapterOrder, savedChapterProgress);
       }
-      const loadedOffline = await loadOffline(initialSeek, savedChapterOrder);
-      if (!loadedOffline) {
-        await loadStream(initialSeek, savedChapterOrder);
-      }
+      await loadChapter(initialSeek, savedChapterOrder);
     };
 
     init();
 
     return () => {
       cancelled = true;
+      loadIdRef.current++;
       clearTimeout(urlRefreshTimer.current);
       clearTimeout(saveTimer.current);
       clearOfflineObjectUrl();
@@ -240,8 +260,7 @@ export default function AudioPlayer({
   }, [
     bookId,
     deviceId,
-    loadStream,
-    loadOffline,
+    loadChapter,
     refreshDownloadedState,
     clearOfflineObjectUrl,
     hasChapters,
@@ -258,8 +277,8 @@ export default function AudioPlayer({
       });
 
       const blob = data instanceof Blob ? data : new Blob([data]);
-      await saveOfflineAudio(bookId, blob);
-      setIsDownloaded(true);
+      await saveOfflineAudio(bookId, activeChapterId ?? WHOLE_BOOK_ID, blob);
+      await refreshDownloadedState();
     } catch (e: any) {
       setError(
         e?.response?.data?.message || "Failed to download for offline use",
@@ -295,7 +314,9 @@ export default function AudioPlayer({
   }, [bookId, deviceId, activeChapterOrder, chapters, hasChapters]);
 
   const changeChapter = async (chapterOrder: number) => {
-    if (!hasChapters || chapterOrder === activeChapterOrder) return;
+    if (!hasChapters) return;
+    // Tapping the current chapter only does something as a retry after an error.
+    if (chapterOrder === activeChapterOrder && !error) return;
 
     const audio = audioRef.current;
     if (audio) {
@@ -309,10 +330,13 @@ export default function AudioPlayer({
     setCurrentTime(seekTo);
     setDuration(0);
 
-    if (offlineMode) {
-      await loadOffline(seekTo, chapterOrder);
-    } else {
-      await loadStream(seekTo, chapterOrder);
+    if (!(await loadChapter(seekTo, chapterOrder))) {
+      // Still on the previous chapter, so show its position again.
+      if (audio) {
+        setCurrentTime(audio.currentTime);
+        setDuration(audio.duration || 0);
+      }
+      return;
     }
 
     try {
@@ -391,11 +415,13 @@ export default function AudioPlayer({
       document.removeEventListener("fullscreenchange", onFullscreenChange);
   }, []);
 
+  const downloadLabel =
+    chapters.length > 1 ? "Download chapter" : "Download";
   const pct = duration > 0 ? (currentTime / duration) * 100 : 0;
 
   const playerContent = (
     <div className="flex flex-col h-full gap-4">
-      {error ? (
+      {error && (
         <div
           className={`rounded-lg p-4 text-sm border ${
             fullscreen
@@ -405,7 +431,7 @@ export default function AudioPlayer({
         >
           {error}
         </div>
-      ) : (
+      )}
         <>
           {/* Cover and Info Section */}
           {fullscreen ? (
@@ -447,14 +473,16 @@ export default function AudioPlayer({
                     ) : (
                       <>
                         <Download size={13} />{" "}
-                        {downloading ? "Saving..." : "Download"}
+                        {downloading ? "Saving..." : downloadLabel}
                       </>
                     )}
                   </button>
                 </div>
                 {isDownloaded && (
                   <p className="text-sm font-medium text-emerald-400">
-                    Available offline
+                    {hasChapters
+                      ? "This chapter is available offline"
+                      : "Available offline"}
                   </p>
                 )}
               </div>
@@ -483,7 +511,9 @@ export default function AudioPlayer({
                   </p>
                   {isDownloaded && (
                     <p className="mt-1 font-medium text-xs text-emerald-600">
-                      Available offline
+                      {hasChapters
+                      ? "This chapter is available offline"
+                      : "Available offline"}
                     </p>
                   )}
                 </div>
@@ -504,7 +534,7 @@ export default function AudioPlayer({
                   ) : (
                     <>
                       <Download size={13} />{" "}
-                      {downloading ? "Saving..." : "Download"}
+                      {downloading ? "Saving..." : downloadLabel}
                     </>
                   )}
                 </button>
@@ -535,6 +565,13 @@ export default function AudioPlayer({
                     }`}
                   >
                     {chapter.title}
+                    {downloadedIds.has(chapter.id) && (
+                      <CheckCircle2
+                        size={12}
+                        className="inline ml-1 -mt-0.5"
+                        aria-label="Downloaded"
+                      />
+                    )}
                   </button>
                 ))}
               </div>
@@ -694,7 +731,6 @@ export default function AudioPlayer({
             </div>
           </div>
         </>
-      )}
     </div>
   );
 

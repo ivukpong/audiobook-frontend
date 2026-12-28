@@ -5,6 +5,13 @@ const withPWA = require("next-pwa")({
   disable: process.env.NODE_ENV === "development",
   runtimeCaching: [
     {
+      // Audio links expire and audio files are large, so never cache either.
+      // Offline listening uses the player's own downloads instead.
+      urlPattern:
+        /^https?:\/\/(?:[^/]+\/api\/playback\/|res\.cloudinary\.com\/[^/]+\/video\/).*/,
+      handler: "NetworkOnly",
+    },
+    {
       // Cache API book listings for offline browsing
       urlPattern: /^https?.+\/api\/books/,
       handler: "NetworkFirst",

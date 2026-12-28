@@ -1,9 +1,13 @@
 const DB_NAME = "audora-offline";
-const STORE_NAME = "audio";
-const DB_VERSION = 1;
+const STORE_NAME = "chapters";
+// Version 1 kept one file per book without recording which chapter it was, so
+// that file played for every chapter.
+const LEGACY_STORE_NAME = "audio";
+const DB_VERSION = 2;
 
 type OfflineAudioRecord = {
   bookId: string;
+  chapterId: string;
   blob: Blob;
   updatedAt: number;
 };
@@ -20,14 +24,22 @@ function openDb(): Promise<IDBDatabase> {
 
     req.onupgradeneeded = () => {
       const db = req.result;
+      if (db.objectStoreNames.contains(LEGACY_STORE_NAME)) {
+        db.deleteObjectStore(LEGACY_STORE_NAME);
+      }
       if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: "bookId" });
+        db.createObjectStore(STORE_NAME, { keyPath: ["bookId", "chapterId"] });
       }
     };
 
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error("Failed to open offline database"));
   });
+}
+
+function bookRange(bookId: string) {
+  // In IndexedDB key order an array sorts after every string.
+  return IDBKeyRange.bound([bookId], [bookId, []]);
 }
 
 function withStore<T>(
@@ -49,38 +61,57 @@ function withStore<T>(
   );
 }
 
-export async function saveOfflineAudio(bookId: string, blob: Blob): Promise<void> {
+export async function saveOfflineAudio(
+  bookId: string,
+  chapterId: string,
+  blob: Blob,
+): Promise<void> {
   await withStore<void>("readwrite", (store) =>
-    store.put({ bookId, blob, updatedAt: Date.now() } satisfies OfflineAudioRecord),
+    store.put({
+      bookId,
+      chapterId,
+      blob,
+      updatedAt: Date.now(),
+    } satisfies OfflineAudioRecord),
   );
 }
 
-export async function getOfflineAudio(bookId: string): Promise<Blob | null> {
+export async function getOfflineAudio(
+  bookId: string,
+  chapterId: string,
+): Promise<Blob | null> {
   const record = await withStore<OfflineAudioRecord | undefined>("readonly", (store) =>
-    store.get(bookId),
+    store.get([bookId, chapterId]),
   );
   return record?.blob || null;
 }
 
-export async function hasOfflineAudio(bookId: string): Promise<boolean> {
-  const record = await withStore<OfflineAudioRecord | undefined>("readonly", (store) =>
-    store.get(bookId),
+export async function listOfflineChapterIds(bookId: string): Promise<string[]> {
+  const keys = await withStore<[string, string][]>("readonly", (store) =>
+    store.getAllKeys(bookRange(bookId)),
   );
-  return Boolean(record?.blob);
+  return keys.map(([, chapterId]) => chapterId);
 }
 
+/** Removes every downloaded chapter of the book. */
 export async function removeOfflineAudio(bookId: string): Promise<void> {
-  await withStore<void>("readwrite", (store) => store.delete(bookId));
+  await withStore<void>("readwrite", (store) => store.delete(bookRange(bookId)));
 }
 
+/** One entry per book, totalling its downloaded chapters. */
 export async function listOfflineAudioMeta(): Promise<OfflineAudioMeta[]> {
   const records = await withStore<OfflineAudioRecord[]>("readonly", (store) =>
     store.getAll(),
   );
 
-  return records.map((record) => ({
-    bookId: record.bookId,
-    sizeBytes: record.blob.size,
-    updatedAt: record.updatedAt,
-  }));
+  const byBook = new Map<string, OfflineAudioMeta>();
+  for (const { bookId, blob, updatedAt } of records) {
+    const meta = byBook.get(bookId);
+    byBook.set(bookId, {
+      bookId,
+      sizeBytes: (meta?.sizeBytes ?? 0) + blob.size,
+      updatedAt: Math.max(meta?.updatedAt ?? 0, updatedAt),
+    });
+  }
+  return Array.from(byBook.values());
 }
